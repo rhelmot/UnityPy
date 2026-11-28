@@ -12,6 +12,7 @@ from ..enums import (
     TextureDimension,
 )
 from ..helpers import CompressionHelper
+from ..helpers.ShaderProgram import ShaderProgram as ShaderProgramData
 from ..streams import EndianBinaryReader
 
 if TYPE_CHECKING:
@@ -574,35 +575,13 @@ class ShaderSubProgram:
     m_ProgramCode: bytes
     m_LocalKeywords: Optional[List[str]]
 
-    def __init__(self, reader: EndianBinaryReader):
-        # LoadGpuProgramFromData
-        # 201509030 - Unity 5.3
-        # 201510240 - Unity 5.4
-        # 201608170 - Unity 5.5
-        # 201609010 - Unity 5.6, 2017.1 & 2017.2
-        # 201708220 - Unity 2017.3, Unity 2017.4 & Unity 2018.1
-        # 201802150 - Unity 2018.2 & Unity 2018.3
-        # 201806140 - Unity 2019.1~2020.1
-        # 202012090 - Unity 2021.2
-
-        self.m_Version = reader.read_int()
-        self.m_ProgramType = ShaderGpuProgramType(reader.read_int())
-        reader.Position += 12
-
-        if self.m_Version >= 201608170:
-            reader.Position += 4
-
-        m_KeywordSize = reader.read_int()
-        self.m_Keywords = [reader.read_aligned_string() for _ in range(m_KeywordSize)]
-
-        if 201806140 <= self.m_Version < 202012090:
-            m_LocalKeywordsSize = reader.read_int()
-            self.m_LocalKeywords = [reader.read_aligned_string() for _ in range(m_LocalKeywordsSize)]
-        else:
-            self.m_LocalKeywords = None
-
-        self.m_ProgramCode = reader.read_byte_array()
-        reader.align_stream()
+    def __init__(self, reader: EndianBinaryReader) -> None:
+        program = ShaderProgramData.from_reader(reader)
+        self.m_Version = program.version
+        self.m_ProgramType = ShaderGpuProgramType(program.program_type)
+        self.m_Keywords = program.keywords
+        self.m_LocalKeywords = program.local_keywords
+        self.m_ProgramCode = program.code
 
     def Export(self) -> str:
         sb = []
