@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from itertools import groupby
 from typing import TYPE_CHECKING, List, Optional, Tuple, TypeVar, Union
+from dataclasses import dataclass
 
 from ..enums import (
     PassType,
@@ -12,7 +13,7 @@ from ..enums import (
     TextureDimension,
 )
 from ..helpers import CompressionHelper
-from ..streams import EndianBinaryReader
+from ..streams import EndianBinaryReader, EndianBinaryWriter
 
 if TYPE_CHECKING:
     from ..classes import (
@@ -56,7 +57,11 @@ def export_shader(m_Shader: Shader) -> str:
 
 
 def ConvertSerializedShader(m_Shader: Shader) -> str:
-    shaderPrograms = []
+    parsed = parse_shader_programs(m_Shader)
+    return ConvertSerializedShaderParsedForm(m_Shader.m_ParsedForm, list(parsed.keys()), list(parsed.values()))
+
+def parse_shader_programs(m_Shader: Shader) -> dict[int, ShaderProgram]:
+    result = {}
 
     platformNumber = len(m_Shader.platforms)
     compressed_blob = bytes(m_Shader.compressedBlob)
@@ -79,15 +84,12 @@ def ConvertSerializedShader(m_Shader: Shader) -> str:
         compressedBytes = compressed_blob[offset : offset + compressedSize]
         decompressedBytes = CompressionHelper.decompress_lz4(compressedBytes, decompressedSize)
 
-        shaderPrograms.append(
-            ShaderProgram(
-                EndianBinaryReader(decompressedBytes, endian="<"),
-                m_Shader.object_reader.version,
-            )
+        result[get_entry(m_Shader.platforms, i)] = ShaderProgram(
+            EndianBinaryReader(decompressedBytes, endian="<"),
+            m_Shader.object_reader.version,
         )
 
-    return ConvertSerializedShaderParsedForm(m_Shader.m_ParsedForm, m_Shader.platforms, shaderPrograms)
-
+    return result
 
 def ConvertSerializedShaderParsedForm(
     m_ParsedForm: SerializedShader,
@@ -555,8 +557,9 @@ class ShaderProgram:
         for i in range(subProgramCapacity):
             reader.Position = 4 + i * entrySize
             offset = reader.read_int()
+            size = reader.read_int()
             reader.Position = offset
-            self.m_SubPrograms[i] = ShaderSubProgram(reader)
+            self.m_SubPrograms[i] = ShaderSubProgram.from_reader(reader, size)
 
     def Export(self, shader: str) -> str:
         shader = re.sub(
@@ -568,13 +571,18 @@ class ShaderProgram:
         return shader
 
 
+@dataclass
 class ShaderSubProgram:
     m_Version: int
+    m_ProgramType: ShaderGpuProgramType
+    m_Statistics: tuple[int, ...]
     m_Keywords: List[str]
-    m_ProgramCode: bytes
     m_LocalKeywords: Optional[List[str]]
+    m_ProgramCode: bytes
+    parameters_bytes: bytes | None
 
-    def __init__(self, reader: EndianBinaryReader):
+    @classmethod
+    def from_reader(cls, reader: EndianBinaryReader, total_size: int | None = None):
         # LoadGpuProgramFromData
         # 201509030 - Unity 5.3
         # 201510240 - Unity 5.4
@@ -585,24 +593,33 @@ class ShaderSubProgram:
         # 201806140 - Unity 2019.1~2020.1
         # 202012090 - Unity 2021.2
 
-        self.m_Version = reader.read_int()
-        self.m_ProgramType = ShaderGpuProgramType(reader.read_int())
-        reader.Position += 12
-
-        if self.m_Version >= 201608170:
-            reader.Position += 4
-
-        m_KeywordSize = reader.read_int()
-        self.m_Keywords = [reader.read_aligned_string() for _ in range(m_KeywordSize)]
-
-        if 201806140 <= self.m_Version < 202012090:
-            m_LocalKeywordsSize = reader.read_int()
-            self.m_LocalKeywords = [reader.read_aligned_string() for _ in range(m_LocalKeywordsSize)]
-        else:
-            self.m_LocalKeywords = None
-
-        self.m_ProgramCode = reader.read_byte_array()
+        base_position = reader.Position
+        m_Version = reader.read_int()
+        m_ProgramType = ShaderGpuProgramType(reader.read_int())
+        m_Statistics = reader.read_int_array(4 if m_Version >= 201608170 else 3)
+        m_Keywords = reader.read_string_array()
+        m_LocalKeywords = reader.read_string_array() if 201806140 <= m_Version < 202012090 else None
+        m_ProgramCode = reader.read_byte_array()
         reader.align_stream()
+        if total_size is not None:
+            remaining_size = total_size - (reader.Position - base_position)
+            parameters_bytes = reader.read(remaining_size)
+        else:
+            parameters_bytes = None
+
+        return cls(m_Version, m_ProgramType, m_Statistics, m_Keywords, m_LocalKeywords, m_ProgramCode, parameters_bytes)
+
+    def to_writer(self, writer: EndianBinaryWriter):
+        writer.write_int(self.m_Version)
+        writer.write_int(self.m_ProgramType)
+        writer.write_int_array(self.m_Statistics)
+        writer.write_string_array(self.m_Keywords)
+        if self.m_LocalKeywords is not None:
+            writer.write_string_array(self.m_LocalKeywords)
+        writer.write_byte_array(self.m_ProgramCode)
+        writer.align_stream()
+        if self.parameters_bytes is not None:
+            writer.write(self.parameters_bytes)
 
     def Export(self) -> str:
         sb = []
