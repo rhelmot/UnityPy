@@ -6,7 +6,7 @@ import sys
 from io import BufferedReader, IOBase
 from struct import Struct, unpack
 from types import MethodType
-from typing import Any, Callable, ClassVar, Dict, List, Literal, Optional, Tuple, Union
+from typing import Any, Callable, ClassVar, Dict, List, Literal, Optional, Tuple, Union, TypeVar
 
 reNot0 = re.compile(b"(.*?)\x00", re.S)
 
@@ -29,6 +29,7 @@ TYPE_PARAM_SIZE_LIST = [
 MEMORY_FUNCTIONS: Dict[Endianess, Dict[str, Callable[["EndianBinaryReader_Memoryview"], Any]]] = {"<": {}, ">": {}}
 STREAM_FUNCTIONS: Dict[Endianess, Dict[str, Callable[["EndianBinaryReader_Streamable"], Any]]] = {"<": {}, ">": {}}
 
+T = TypeVar("T")
 
 class EndianBinaryReader:
     Length: int
@@ -97,7 +98,12 @@ class EndianBinaryReader:
         return unpack(self.endian + "B", self.read(1))[0]
 
     def read_bytes(self, num: int) -> builtins.bytes:
-        return self.read(num)
+        if num < 0:
+            raise ValueError("Negative number of bytes requested")
+        result = self.read(num)
+        if len(result) != num:
+            raise ValueError("Wrong number of bytes read (EOF?)")
+        return result
 
     def read_short(self) -> int:
         return unpack(self.endian + "h", self.read(2))[0]
@@ -129,6 +135,8 @@ class EndianBinaryReader:
     def read_string(self, size: Optional[int] = None) -> str:
         if size is None:
             return self.read_string_to_null()
+        elif size < 0:
+            raise ValueError("Requested string size is negative")
         else:
             raw = self.read_bytes(size)
             return raw.decode("utf8", "surrogateescape")
@@ -143,22 +151,22 @@ class EndianBinaryReader:
                 raise ValueError("Unterminated string: %r" % ret)
         return b"".join(ret).decode("utf8", "surrogateescape")
 
-    def read_aligned_string(self) -> str:
-        length = self.read_int()
-        if 0 < length <= self.Length - self.Position:
-            string_data = bytes(self.read_bytes(length))
-            result = string_data.decode("utf8", "surrogateescape")
-            self.align_stream()
-            return result
-        return ""
+    def read_aligned_string(self, alignment=4) -> str:
+        result = self.read_byte_array().decode("utf8", "surrogateescape")
+        self.align_stream(alignment)
+        return result
 
     def align_stream(self, alignment=4):
         self.Position += (alignment - self.Position % alignment) % alignment
 
     def read_byte_array(self) -> builtins.bytes:
-        return self.read(self.read_int())
+        return self.read_bytes(self.read_int())
 
-    def read_array(self, command: Callable, length: int) -> list:
+    def read_array(self, command: Callable[[], T], length: Optional[int] = None) -> list[T]:
+        if length is None:
+            length = self.read_int()
+        if length < 0:
+            raise ValueError("Array length is negative")
         return [command() for _ in range(length)]
 
     def read_array_struct(self, param: str, length: Optional[int] = None) -> tuple:
@@ -263,12 +271,12 @@ class EndianBinaryReader_Memoryview(EndianBinaryReader):
         self.Position += struct.size
         return value
 
-    def read_aligned_string(self) -> str:
+    def read_aligned_string(self, alignment=4) -> str:
         length = self.read_int()
         if 0 < length <= self.Length - self.Position:
             string_data = self.read_bytes(length)
             result = bytes(string_data).decode("utf8", "surrogateescape")
-            self.align_stream()
+            self.align_stream(alignment)
             return result
         return ""
 

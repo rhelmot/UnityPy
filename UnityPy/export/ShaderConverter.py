@@ -5,6 +5,7 @@ from itertools import groupby
 from typing import TYPE_CHECKING, List, Optional, Tuple, TypeVar, Union
 from dataclasses import dataclass
 
+from ..classes import ShaderBindChannel
 from ..enums import (
     PassType,
     SerializedPropertyType,
@@ -547,7 +548,7 @@ class ShaderProgram:
 
     def __init__(self, reader: EndianBinaryReader, version: Tuple[int, int, int, int]):
         subProgramCapacity = reader.read_int()
-        self.m_SubPrograms = [None] * subProgramCapacity
+        self.m_SubPrograms = []
 
         if version >= (2019, 3):  # 2019.3 and up
             entrySize = 12
@@ -559,7 +560,9 @@ class ShaderProgram:
             offset = reader.read_int()
             size = reader.read_int()
             reader.Position = offset
-            self.m_SubPrograms[i] = ShaderSubProgram.from_reader(reader, size)
+            data = reader.read_bytes(size)
+            subreader = EndianBinaryReader(data, reader.endian)
+            self.m_SubPrograms.append(ShaderSubProgram.from_reader(subreader))
 
     def Export(self, shader: str) -> str:
         shader = re.sub(
@@ -572,6 +575,80 @@ class ShaderProgram:
 
 
 @dataclass
+class ShaderProgramParameter:
+    name: str
+    parameter_type: int
+    rows: int
+    columns: int
+    is_matrix: bool
+    array_size: int
+    offset: int
+
+    @classmethod
+    def from_reader(cls, reader: EndianBinaryReader) -> ShaderProgramParameter:
+        name = reader.read_aligned_string()
+        parameter_type, rows, columns, is_matrix, array_size, offset = reader.read_int_array(6)
+        if is_matrix not in (0, 1):
+            raise ValueError("Invalid shader matrix flag")
+        return cls(name, parameter_type, rows, columns, bool(is_matrix), array_size, offset)
+
+
+@dataclass
+class ShaderProgramStruct:
+    name: str
+    offset: int
+    array_size: int
+    size: int
+    members: list[ShaderProgramParameter]
+
+    @classmethod
+    def from_reader(cls, reader: EndianBinaryReader) -> ShaderProgramStruct:
+        name = reader.read_aligned_string()
+        offset, array_size, size = reader.read_int_array(3)
+        members = reader.read_array(lambda: ShaderProgramParameter.from_reader(reader))
+        return cls(name, offset, array_size, size, members)
+
+
+@dataclass
+class ShaderProgramConstantBuffer:
+    name: str
+    size: int
+    members: list[ShaderProgramParameter]
+    structs: list[ShaderProgramStruct] | None
+
+    @classmethod
+    def from_reader(cls, reader: EndianBinaryReader, version: int) -> ShaderProgramConstantBuffer:
+        name = reader.read_aligned_string()
+        size = reader.read_int()
+        members = reader.read_array(lambda: ShaderProgramParameter.from_reader(reader))
+        structs = None
+        if version >= 201708220:
+            structs = reader.read_array(lambda: ShaderProgramStruct.from_reader(reader))
+        return cls(name, size, members, structs)
+
+
+@dataclass
+class ShaderProgramResourceBinding:
+    name: str
+    kind: int
+    index: int
+    # The meaning of these serialized words depends on the binding kind and version.
+    binding_data: tuple[int, ...]
+
+    @classmethod
+    def from_reader(cls, reader: EndianBinaryReader, version: int) -> ShaderProgramResourceBinding:
+        name = reader.read_aligned_string()
+        kind, index = reader.read_int_array(2)
+        if kind == 0:  # Texture and sampler association.
+            word_count = 1 if version == 201609010 else 2
+        elif kind in (1, 2, 4):  # Constant buffer, buffer, or inline sampler.
+            word_count = 1
+        else:
+            raise ValueError(f"Unsupported shader resource binding kind {kind}")
+        return cls(name, kind, index, reader.read_int_array(word_count))
+
+
+@dataclass
 class ShaderSubProgram:
     m_Version: int
     m_ProgramType: ShaderGpuProgramType
@@ -580,9 +657,13 @@ class ShaderSubProgram:
     m_LocalKeywords: Optional[List[str]]
     m_ProgramCode: bytes
     parameters_bytes: bytes | None
+    source_map: int | None = None
+    channels: list[ShaderBindChannel] | None = None
+    constant_buffers: list[ShaderProgramConstantBuffer] | None = None
+    resource_bindings: list[ShaderProgramResourceBinding] | None = None
 
     @classmethod
-    def from_reader(cls, reader: EndianBinaryReader, total_size: int | None = None):
+    def from_reader(cls, reader: EndianBinaryReader) -> ShaderSubProgram:
         # LoadGpuProgramFromData
         # 201509030 - Unity 5.3
         # 201510240 - Unity 5.4
@@ -593,7 +674,6 @@ class ShaderSubProgram:
         # 201806140 - Unity 2019.1~2020.1
         # 202012090 - Unity 2021.2
 
-        base_position = reader.Position
         m_Version = reader.read_int()
         m_ProgramType = ShaderGpuProgramType(reader.read_int())
         m_Statistics = reader.read_int_array(4 if m_Version >= 201608170 else 3)
@@ -601,15 +681,12 @@ class ShaderSubProgram:
         m_LocalKeywords = reader.read_string_array() if 201806140 <= m_Version < 202012090 else None
         m_ProgramCode = reader.read_byte_array()
         reader.align_stream()
-        if total_size is not None:
-            remaining_size = total_size - (reader.Position - base_position)
-            if remaining_size < 0:
-                raise ValueError("Read past the end of our supposed size for this ShaderSubProgram")
-            parameters_bytes = reader.read(remaining_size)
-        else:
-            parameters_bytes = None
+        # parameters_bytes = reader.read()
+        parameters_bytes = None  # TODO clean this interface up
+        source_map = reader.read_int()
+        channels = reader.read_array(lambda: ShaderBindChannel(reader.read_int(), reader.read_int()))
 
-        return cls(
+        result = cls(
             m_Version,
             m_ProgramType,
             m_Statistics,
@@ -617,7 +694,14 @@ class ShaderSubProgram:
             m_LocalKeywords,
             m_ProgramCode,
             parameters_bytes,
+            source_map,
+            channels,
         )
+        if m_Version < 202012090:  # from here out, constant buffers and resources are stored in a separate parameter entry...
+            result.constant_buffers = reader.read_array(lambda: ShaderProgramConstantBuffer.from_reader(reader, m_Version))
+            result.resource_bindings = reader.read_array(lambda: ShaderProgramResourceBinding.from_reader(reader, m_Version))
+
+        return result
 
     def to_writer(self, writer: EndianBinaryWriter):
         writer.write_int(self.m_Version)

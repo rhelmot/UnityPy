@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from abc import ABC
-from typing import List, Optional, Tuple, TypeVar, Union
+from typing import List, Optional, Tuple, TypeVar, Union, TYPE_CHECKING
 
 from attrs import define as attrs_define
 
@@ -22,8 +22,16 @@ from .PPtr import PPtr
 
 T = TypeVar("T")
 
+if TYPE_CHECKING:
+    from attrs import attrib as attrs_attrib, field as attrs_field
+    from typing_extensions import dataclass_transform
+else:
+    dataclass_transform = lambda *args, **kwargs: lambda x: x
+    attrs_attrib = None
+    attrs_field = None
 
-def unitypy_define(cls: T) -> T:
+@dataclass_transform(field_specifiers=(attrs_attrib, attrs_field))
+def unitypy_define(cls):
     """
     A hacky solution to bypass multiple problems related to attrs and inheritance.
 
