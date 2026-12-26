@@ -603,11 +603,21 @@ class ShaderSubProgram:
         reader.align_stream()
         if total_size is not None:
             remaining_size = total_size - (reader.Position - base_position)
+            if remaining_size < 0:
+                raise ValueError("Read past the end of our supposed size for this ShaderSubProgram")
             parameters_bytes = reader.read(remaining_size)
         else:
             parameters_bytes = None
 
-        return cls(m_Version, m_ProgramType, m_Statistics, m_Keywords, m_LocalKeywords, m_ProgramCode, parameters_bytes)
+        return cls(
+            m_Version,
+            m_ProgramType,
+            m_Statistics,
+            m_Keywords,
+            m_LocalKeywords,
+            m_ProgramCode,
+            parameters_bytes,
+        )
 
     def to_writer(self, writer: EndianBinaryWriter):
         writer.write_int(self.m_Version)
